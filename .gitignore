@@ -1,0 +1,53 @@
+# ─────────────────────────────────────────────
+# Données et caches lourds (régénérables via les scripts)
+# ─────────────────────────────────────────────
+data/
+checkpoints/
+*.parquet
+*.arrow
+
+# Aperçus et figures générés
+*.png
+!docs/**/*.png
+
+# ─────────────────────────────────────────────
+# Modèles et artefacts d'entraînement
+# ─────────────────────────────────────────────
+*.pt
+*.pth
+*.safetensors
+*.ckpt
+wandb/
+mlruns/
+
+# ─────────────────────────────────────────────
+# Python
+# ─────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+.ipynb_checkpoints/
+
+# ─────────────────────────────────────────────
+# Environnements virtuels
+# ─────────────────────────────────────────────
+.venv/
+venv/
+env/
+
+# ─────────────────────────────────────────────
+# Poetry / pyenv (on garde pyproject.toml et poetry.lock !)
+# ─────────────────────────────────────────────
+.python-version
+
+# ─────────────────────────────────────────────
+# Système
+# ─────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
