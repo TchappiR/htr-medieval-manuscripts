@@ -51,6 +51,48 @@ class ConfigPreprocesseur:
     masquer_enluminures: bool = True
     saturation_seuil: int = 60  # pixels HSV au-dessus = enluminure
 
+    @classmethod
+    def pour_lignes(cls) -> "ConfigPreprocesseur":
+        """Préréglage adapté aux images de LIGNES déjà extraites (CATMuS).
+
+        Sur une ligne extraite le long de sa baseline :
+        - pas de correction d'inclinaison (la ligne est déjà horizontale, et
+          Hough est peu fiable sur un petit fragment) ;
+        - CLAHE activé (améliore l'encre pâlie) ;
+        - binarisation désactivée par défaut (TrOCR préfère le niveau de gris ;
+          à activer en ablation pour mesurer son impact) ;
+        - pas de masquage d'enluminures (rare au niveau ligne).
+
+        Returns:
+            Configuration adaptée aux lignes.
+
+        Example:
+            >>> pp = Preprocesseur(ConfigPreprocesseur.pour_lignes())
+        """
+        return cls(
+            activer_deskew=False,
+            activer_clahe=True,
+            activer_binarisation=False,
+            masquer_enluminures=False,
+        )
+
+    @classmethod
+    def pour_pages(cls) -> "ConfigPreprocesseur":
+        """Préréglage adapté aux PAGES entières (démo pipeline de bout en bout).
+
+        Active toute la chaîne (deskew, CLAHE, binarisation, enluminures),
+        utile pour le traitement d'un scan brut avant segmentation Kraken.
+
+        Returns:
+            Configuration complète pour pages entières.
+        """
+        return cls(
+            activer_deskew=True,
+            activer_clahe=True,
+            activer_binarisation=True,
+            masquer_enluminures=True,
+        )
+
 
 class Preprocesseur:
     """Pipeline de prétraitement d'images de manuscrits anciens.
