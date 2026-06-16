@@ -65,37 +65,78 @@ class ConfigEntrainement:
 class DatasetHTR(Dataset):
     """Dataset PyTorch pour le fine-tuning TrOCR.
 
-    Chaque exemple est une paire (image de ligne, transcription).
-    Les images sont redimensionnées au format attendu par TrOCR (384×384).
+    Chaque exemple est une paire (image de ligne, transcription). Les images
+    sont chargées À LA DEMANDE (lazy) via leur référence — jamais toutes en
+    mémoire — puis prétraitées et redimensionnées au format TrOCR (384×384).
 
     Args:
-        exemples: Liste de dicts {'image': PIL.Image, 'transcription': str}.
+        exemples: Liste de dicts contenant 'transcription' et, soit 'image'
+            (PIL déjà chargée), soit 'ref' ({'source_idx', 'index'}).
         processeur: TrOCRProcessor pour encoder images et textes.
+        datasets_bruts: Liste de datasets HuggingFace pour résoudre les 'ref'
+            (requis si les exemples n'ont pas de clé 'image').
+        preprocesseur: Préprocesseur optionnel appliqué à chaque image.
         augmenter: Si True, applique des augmentations de données.
 
     Example:
-        >>> ds = DatasetHTR(split_train, processeur, augmenter=True)
+        >>> ds = DatasetHTR(split_train, processeur,
+        ...                 datasets_bruts=datasets, preprocesseur=pp, augmenter=True)
         >>> batch = ds[0]
         >>> batch['pixel_values'].shape
         torch.Size([3, 384, 384])
     """
 
-    def __init__(self, exemples: list[dict], processeur, augmenter: bool = False):
+    def __init__(
+        self,
+        exemples: list[dict],
+        processeur,
+        datasets_bruts: list | None = None,
+        preprocesseur=None,
+        augmenter: bool = False,
+    ):
         self.exemples = exemples
         self.processeur = processeur
+        self.datasets_bruts = datasets_bruts
+        self.preprocesseur = preprocesseur
         self.augmenter = augmenter
 
     def __len__(self) -> int:
         return len(self.exemples)
 
+    def _obtenir_image(self, exemple: dict) -> Image.Image:
+        """Récupère l'image d'un exemple, par clé 'image' ou par 'ref'.
+
+        Args:
+            exemple: Dict contenant 'image' ou 'ref'.
+
+        Returns:
+            Image PIL.
+
+        Raises:
+            KeyError: Si ni 'image' ni 'ref' (avec datasets_bruts) ne sont disponibles.
+        """
+        if "image" in exemple and exemple["image"] is not None:
+            return exemple["image"]
+        if "ref" in exemple and self.datasets_bruts is not None:
+            from src.utils.corpus import charger_image_par_ref
+            return charger_image_par_ref(self.datasets_bruts, exemple["ref"])
+        raise KeyError(
+            "Exemple sans 'image' ni 'ref' résolvable (datasets_bruts manquant)."
+        )
+
     def __getitem__(self, idx: int) -> dict:
         exemple = self.exemples[idx]
-        image = exemple["image"]
+        image = self._obtenir_image(exemple)
         transcription = exemple["transcription"]
 
-        # Conversion en PIL RGB si nécessaire
+        # Conversion en PIL si nécessaire
         if not isinstance(image, Image.Image):
             image = Image.fromarray(image)
+
+        # Prétraitement optionnel (CLAHE, etc.)
+        if self.preprocesseur is not None:
+            image = self.preprocesseur.traiter(image)
+
         image = image.convert("RGB")
 
         # Augmentations de données
@@ -171,6 +212,24 @@ class EntraineurTrOCR:
         self.config = config or ConfigEntrainement()
         self._modele = None
         self._processeur = None
+        self.datasets_bruts = None
+        self.preprocesseur = None
+
+    def configurer_donnees(self, datasets_bruts: list, preprocesseur=None) -> None:
+        """Fournit les sources d'images (pour résoudre les 'ref') et le prétraitement.
+
+        À appeler avant entrainer()/evaluer_baseline() si les exemples du split
+        ne contiennent pas directement les images mais des références 'ref'.
+
+        Args:
+            datasets_bruts: Liste de datasets HuggingFace (cf. charger_sources).
+            preprocesseur: Préprocesseur optionnel appliqué à chaque image.
+
+        Example:
+            >>> entraineur.configurer_donnees(datasets, Preprocesseur(ConfigPreprocesseur.pour_lignes()))
+        """
+        self.datasets_bruts = datasets_bruts
+        self.preprocesseur = preprocesseur
 
     def _charger_modele_base(self):
         """Charge TrOCR et son processeur depuis HuggingFace.
@@ -261,8 +320,16 @@ class EntraineurTrOCR:
             self._charger_modele_base()
         self._appliquer_lora()
 
-        ds_train = DatasetHTR(split_train, self._processeur, augmenter=True)
-        ds_val = DatasetHTR(split_val, self._processeur, augmenter=False)
+        ds_train = DatasetHTR(
+            split_train, self._processeur,
+            datasets_bruts=self.datasets_bruts, preprocesseur=self.preprocesseur,
+            augmenter=True,
+        )
+        ds_val = DatasetHTR(
+            split_val, self._processeur,
+            datasets_bruts=self.datasets_bruts, preprocesseur=self.preprocesseur,
+            augmenter=False,
+        )
 
         loader_train = DataLoader(ds_train, batch_size=self.config.batch_size, shuffle=True)
 
@@ -416,8 +483,10 @@ class EntraineurTrOCR:
     def _calculer_cer_dataset(self, exemples: list[dict]) -> float:
         """Calcule le CER moyen sur un ensemble d'exemples.
 
+        Les images sont chargées à la demande via 'image' ou 'ref'.
+
         Args:
-            exemples: Liste de dicts avec 'image' et 'transcription'.
+            exemples: Liste de dicts avec 'transcription' et ('image' ou 'ref').
 
         Returns:
             CER moyen (entre 0.0 et 1.0).
@@ -430,16 +499,26 @@ class EntraineurTrOCR:
         self._modele.eval()
         with torch.no_grad():
             for ex in exemples:
-                image = ex["image"]
-                ref = ex["transcription"]
+                # Résolution de l'image : clé 'image' ou référence 'ref'
+                if ex.get("image") is not None:
+                    image = ex["image"]
+                elif "ref" in ex and self.datasets_bruts is not None:
+                    from src.utils.corpus import charger_image_par_ref
+                    image = charger_image_par_ref(self.datasets_bruts, ex["ref"])
+                else:
+                    raise KeyError("Exemple sans image ni ref résolvable.")
+
+                reference = ex["transcription"]
                 if not isinstance(image, Image.Image):
                     image = Image.fromarray(image)
+                if self.preprocesseur is not None:
+                    image = self.preprocesseur.traiter(image)
 
                 preds = self.predire([image])
                 hyp = preds[0]["transcription"]
 
-                distances.append(editdistance.eval(hyp, ref))
-                longueurs.append(len(ref))
+                distances.append(editdistance.eval(hyp, reference))
+                longueurs.append(len(reference))
 
         if sum(longueurs) == 0:
             return 1.0
