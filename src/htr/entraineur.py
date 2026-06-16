@@ -41,24 +41,30 @@ class ConfigEntrainement:
         lora_r: Rang LoRA (8 pour économie, 16 pour performance).
         lora_alpha: Facteur d'échelle LoRA (2× lora_r typiquement).
         lora_dropout: Dropout LoRA.
+        lora_cibler_encodeur: Si True, applique LoRA aussi à l'encodeur visuel
+            (recommandé pour le fort décalage de domaine des écritures médiévales).
         epochs: Nombre maximum d'epochs.
         batch_size: Taille de batch.
         lr: Taux d'apprentissage initial.
         patience: Nombre d'epochs sans amélioration avant arrêt.
         chemin_sortie: Dossier pour sauvegarder les checkpoints.
         device: 'cuda' ou 'cpu'.
+        quantification: None (défaut), '8bit' ou '4bit'. Inutile pour trocr-base
+            (334M, tient en fp16 sur un T4) ; utile surtout pour trocr-large.
         seed: Graine de reproductibilité.
     """
     modele_base: str = MODELE_BASE
     lora_r: int = 8
     lora_alpha: int = 16
     lora_dropout: float = 0.1
+    lora_cibler_encodeur: bool = True
     epochs: int = 30
     batch_size: int = 8
     lr: float = 5e-5
     patience: int = 5
     chemin_sortie: str = "checkpoints/trocr_lora"
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
+    quantification: str | None = None
     seed: int = 42
 
 
@@ -234,35 +240,67 @@ class EntraineurTrOCR:
     def _charger_modele_base(self):
         """Charge TrOCR et son processeur depuis HuggingFace.
 
+        Si config.quantification vaut '8bit' ou '4bit', charge le modèle quantisé
+        via bitsandbytes (QLoRA). Inutile pour trocr-base (tient en fp16 sur T4),
+        utile surtout pour trocr-large.
+
         Raises:
-            ImportError: Si transformers ou peft ne sont pas installés.
+            ImportError: Si transformers/bitsandbytes ne sont pas installés.
         """
         from transformers import TrOCRProcessor, VisionEncoderDecoderModel
 
         log.info(f"Chargement de {self.config.modele_base}...")
         self._processeur = TrOCRProcessor.from_pretrained(self.config.modele_base)
-        self._modele = VisionEncoderDecoderModel.from_pretrained(
-            self.config.modele_base
-        ).to(self.config.device)
+
+        if self.config.quantification in ("8bit", "4bit"):
+            from transformers import BitsAndBytesConfig
+            log.info(f"Quantisation activée : {self.config.quantification}")
+            bnb = BitsAndBytesConfig(
+                load_in_8bit=self.config.quantification == "8bit",
+                load_in_4bit=self.config.quantification == "4bit",
+            )
+            self._modele = VisionEncoderDecoderModel.from_pretrained(
+                self.config.modele_base,
+                quantization_config=bnb,
+                device_map="auto",
+            )
+        else:
+            self._modele = VisionEncoderDecoderModel.from_pretrained(
+                self.config.modele_base
+            ).to(self.config.device)
+
+        # Config indispensable pour la génération TrOCR
+        self._modele.config.decoder_start_token_id = self._processeur.tokenizer.cls_token_id
+        self._modele.config.pad_token_id = self._processeur.tokenizer.pad_token_id
         log.info("Modèle chargé.")
 
     def _appliquer_lora(self):
         """Ajoute les adaptateurs LoRA au modèle TrOCR.
 
-        LoRA (Low-Rank Adaptation) permet le fine-tuning efficace
-        en n'entraînant qu'une fraction des paramètres (~1%).
+        LoRA (Low-Rank Adaptation) permet le fine-tuning efficace en n'entraînant
+        qu'une fraction des paramètres (~1%). On cible les projections d'attention
+        du décodeur (q_proj, v_proj) et, si demandé, de l'encodeur visuel
+        (query, value) — recommandé vu le décalage de domaine médiéval.
 
         Raises:
             ImportError: Si peft n'est pas installé.
         """
-        from peft import LoraConfig, TaskType, get_peft_model
+        from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+
+        # Préparation pour l'entraînement quantisé (QLoRA)
+        if self.config.quantification in ("8bit", "4bit"):
+            self._modele = prepare_model_for_kbit_training(self._modele)
+
+        # Décodeur (BART-style) : q_proj/v_proj ; encodeur (ViT) : query/value
+        cibles = ["q_proj", "v_proj"]
+        if self.config.lora_cibler_encodeur:
+            cibles += ["query", "value"]
 
         lora_config = LoraConfig(
-            task_type=TaskType.SEQ_2_SEQ_LM,
             r=self.config.lora_r,
             lora_alpha=self.config.lora_alpha,
             lora_dropout=self.config.lora_dropout,
-            target_modules=["q_proj", "v_proj"],  # attention Q et V
+            target_modules=cibles,
             bias="none",
         )
         self._modele = get_peft_model(self._modele, lora_config)
